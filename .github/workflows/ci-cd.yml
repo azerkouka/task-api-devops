@@ -1,0 +1,128 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  IMAGE_NAME: task-api
+
+jobs:
+  # 1) Lint + unit tests with coverage
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.13", cache: pip }
+      - run: pip install -r requirements-dev.txt
+      - name: Lint (ruff)
+        run: ruff check .
+      - name: Unit tests
+        run: pytest --cov=app --cov-report=xml --cov-report=term --junitxml=reports/junit.xml
+      - name: Check backend size (< 150 lines)
+        run: test "$(wc -l < app/main.py)" -lt 150
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: test-reports, path: "reports/\ncoverage.xml" }
+
+  # 2) SAST: static analysis of our code + known-vulnerable dependencies
+  sast:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.13", cache: pip }
+      - run: pip install -r requirements-dev.txt
+      - name: Bandit (SAST)
+        run: |
+          mkdir -p reports
+          bandit -r app -f json -o reports/bandit.json || true
+          bandit -r app -f txt -o reports/bandit.txt || true
+          bandit -r app --severity-level medium
+      - name: pip-audit (dependency vulnerabilities)
+        run: pip-audit -r requirements.txt --desc | tee reports/pip-audit.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: sast-reports, path: reports/ }
+
+  # 3) Build the image, scan it with Trivy, push it to Docker Hub (main branch only)
+  build:
+    needs: [test, sast]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build -t $IMAGE_NAME:ci .
+      - name: Trivy image scan (OS + library CVEs)
+        run: |
+          mkdir -p reports
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "$PWD/reports:/reports" \
+            aquasec/trivy:0.58.1 image --severity HIGH,CRITICAL --ignore-unfixed \
+            --format table --output /reports/trivy.txt $IMAGE_NAME:ci
+          cat reports/trivy.txt
+      - uses: actions/upload-artifact@v4
+        with: { name: trivy-report, path: reports/ }
+      - name: Save image for the deploy job
+        run: docker save $IMAGE_NAME:ci | gzip > image.tar.gz
+      - uses: actions/upload-artifact@v4
+        with: { name: image, path: image.tar.gz, retention-days: 1 }
+      - name: Log in to Docker Hub
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Push to Docker Hub
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          REPO=${{ secrets.DOCKERHUB_USERNAME }}/$IMAGE_NAME
+          for TAG in latest sha-${GITHUB_SHA::7}; do
+            docker tag $IMAGE_NAME:ci $REPO:$TAG
+            docker push $REPO:$TAG
+          done
+
+  # 4) Deploy to a throw-away Kubernetes cluster (kind), smoke test, then DAST with OWASP ZAP
+  deploy-and-dast:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: image }
+      - run: gunzip -c image.tar.gz | docker load
+      - name: Create kind cluster
+        uses: helm/kind-action@v1
+        with: { cluster_name: devops }
+      - name: Deploy manifests
+        run: |
+          kind load docker-image $IMAGE_NAME:ci --name devops
+          kubectl apply -k k8s/
+          kubectl -n task-api set image deployment/task-api api=$IMAGE_NAME:ci
+          kubectl -n task-api rollout status deployment/task-api --timeout=180s
+          kubectl -n task-api get pods,svc
+      - name: Smoke test
+        run: |
+          kubectl -n task-api port-forward svc/task-api 8080:80 > /dev/null 2>&1 &
+          for i in $(seq 1 20); do curl -sf http://127.0.0.1:8080/health && break; sleep 2; done
+          curl -sf -X POST http://127.0.0.1:8080/tasks -H 'Content-Type: application/json' -d '{"title":"from CI"}'
+          curl -sf http://127.0.0.1:8080/tasks
+          curl -sf http://127.0.0.1:8080/metrics | grep http_requests_total
+      - name: DAST - OWASP ZAP API scan
+        run: |
+          mkdir -p zap && chmod 777 zap
+          docker run --rm --network host -v "$PWD/zap:/zap/wrk:rw" ghcr.io/zaproxy/zaproxy:stable \
+            zap-api-scan.py -t http://127.0.0.1:8080/openapi.json -f openapi \
+            -r zap-report.html -J zap-report.json -w zap-report.md -I
+          cat zap/zap-report.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Collect sample logs
+        if: always()
+        run: kubectl -n task-api logs deployment/task-api --tail=50 > zap/sample-logs.jsonl || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: dast-report, path: zap/ }
