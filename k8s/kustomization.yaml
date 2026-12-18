@@ -8,5 +8,5 @@ resources:
 images:
   # Change newName to your Docker Hub image, e.g. docker.io/<your-user>/task-api
   - name: task-api
-    newName: task-api
+    newName: docker.io/azerkouka/task-api
     newTag: latest
